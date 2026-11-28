@@ -12,72 +12,92 @@ BOUNDARY = "rangeh-boundary"
 MAX_RANGES = 16
 
 
+def _parse_element(token, total):
+    """Parse one ``first-last`` element. ``None`` means unsatisfiable/invalid."""
+    first, _, last = token.partition("-")
+    first = first.strip()
+    last = last.strip()
+    if not first:
+        # Suffix form ``-n``: the final ``n`` bytes.
+        if not last.isdigit():
+            return None
+        suffix = int(last)
+        if suffix == 0:
+            return None
+        if suffix >= total:
+            return (0, total - 1)
+        return (total - suffix, total - 1)
+    if not first.isdigit():
+        return None
+    start = int(first)
+    if start >= total:
+        return None
+    if not last:
+        return (start, total - 1)
+    if not last.isdigit():
+        return None
+    end = int(last)
+    if start > end:
+        return None
+    if end >= total:
+        end = total - 1
+    return (start, end)
+
+
 def parse_range(value, size):
     """Parse one Range field value into inclusive ``(first, last)`` pairs.
 
     ``None`` means the Range header must be ignored and the full
-    representation returned.
+    representation returned.  The origins are returned in request order and
+    are neither merged nor de-duplicated.
     """
     if value is None:
         return None
-    text = str(value).strip()
-    if not text or "=" not in text:
-        return None
-    unit, _, spec = text.partition("=")
-    if "bytes" not in unit.strip().lower():
-        return None
-    if int(size) <= 0:
-        return None
     total = int(size)
+    if total <= 0:
+        return None
+    text = str(value).strip()
+    unit, sep, spec = text.partition("=")
+    if not sep:
+        return None
+    if unit.strip().lower() != "bytes":
+        return None
     parsed = []
     for element in spec.split(","):
         token = element.strip()
         if not token or "-" not in token:
             return None
-        first, _, last = token.partition("-")
-        first = first.strip()
-        last = last.strip()
-        if not first:
-            if not last.isdigit():
-                return None
-            suffix = int(last)
-            if suffix <= 0:
-                suffix = total
-            parsed.append((max(0, total - suffix), total - 1))
-            continue
-        if not first.isdigit():
+        pair = _parse_element(token, total)
+        if pair is None:
             return None
-        start = int(first)
-        if start >= total:
-            return None
-        if not last:
-            parsed.append((start, total))
-            continue
-        if not last.isdigit():
-            return None
-        end = int(last)
-        if start > end:
-            return None
-        parsed.append((start, min(end, total - 1)))
+        parsed.append(pair)
     if not parsed:
         return None
     return parsed
 
 
 def merge_ranges(ranges, size):
-    """Return the ranges to serve for one response."""
+    """Return the coalesced ranges to serve for one response."""
     total = int(size)
     if total <= 0:
         return []
     cleaned = []
     for start, end in ranges:
         first = max(0, int(start))
-        last = min(int(end), total)
+        last = min(int(end), total - 1)
         if first > last:
             continue
         cleaned.append((first, last))
     cleaned.sort()
-    merged = list(cleaned)
+    merged = []
+    for first, last in cleaned:
+        if merged and first <= merged[-1][1] + 1:
+            prev_first, prev_last = merged[-1]
+            merged[-1] = (prev_first, max(prev_last, last))
+        else:
+            merged.append((first, last))
+    if len(merged) > MAX_RANGES:
+        raise ValueError("too many ranges")
     return merged
 
 
@@ -87,6 +107,8 @@ def build_multipart(ranges, body):
     if not ranges:
         return b""
     marker = BOUNDARY.encode("ascii")
+    if marker in data:
+        raise ValueError("boundary collision")
     total = len(data)
     parts = []
     for start, end in ranges:
@@ -100,10 +122,15 @@ def build_multipart(ranges, body):
 
 
 def _header(headers, name):
+    wanted = name.lower()
     for key, value in (headers or {}).items():
-        if str(key) == name:
+        if str(key).lower() == wanted:
             return value
     return None
+
+
+def _is_weak(tag):
+    return str(tag).strip().startswith("W/")
 
 
 def check_if_range(etag, last_modified, headers):
@@ -115,12 +142,13 @@ def check_if_range(etag, last_modified, headers):
     if not text:
         return True
     if text.startswith('"') or text.startswith("W/"):
+        # An entity-tag validator.  A weak validator never matches.
+        if text.startswith("W/"):
+            return False
         if etag is None:
             return False
-        if text.startswith("W/"):
-            text = text[2:]
         current = str(etag).strip()
-        if current.startswith("W/"):
+        if _is_weak(current):
             return False
         return text == current
     if last_modified is None:
@@ -130,10 +158,4 @@ def check_if_range(etag, last_modified, headers):
 
 def batch_parse(items):
     """Parse several independent ``(value, size)`` pairs."""
-    results = []
-    shared = None
-    for value, size in items:
-        if shared is None:
-            shared = size
-        results.append(parse_range(value, shared))
-    return results
+    return [parse_range(value, size) for value, size in items]
